@@ -3388,6 +3388,8 @@ async def test_dns_traces_fire_for_real_resolved_host_only(real_upstream: TestSe
     assert "on_dns_cache_miss" in events
     assert "on_dns_resolvehost_start" in events
     assert "on_dns_resolvehost_end" in events
+
+
 @pytest.mark.parametrize("mock_external_urls", [False, True], ids=["server_url", "external_urls"])
 @pytest.mark.parametrize("scenario", ["exception_handler", "no_handler", "upstream_failure"])
 async def test_dropped_connection_sends_no_bytes_and_logs_502(scenario: str, mock_external_urls: bool, caplog):
