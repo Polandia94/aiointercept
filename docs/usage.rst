@@ -233,6 +233,12 @@ Pass a compiled :class:`re.Pattern` to match a family of URLs:
 
     # Matches https://api.example.com/users/1, /users/42, etc.
 
+.. note::
+
+   Patterns are matched against the URL without a default port: aiohttp never puts
+   ``:80`` or ``:443`` in the ``Host`` header, so a pattern containing them never
+   matches. Write ``https://api.example.com/...``, not ``https://api.example.com:443/...``.
+
 Repeat and response queuing
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

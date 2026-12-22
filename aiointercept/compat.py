@@ -14,6 +14,9 @@ def normalize_url(url: "URL | str") -> URL:
     url = URL(url)
     if url.fragment:
         url = url.with_fragment(None)
+    # yarl prints but does not equate an explicit default port (":80" on http).
+    if url.explicit_port is not None and url.is_default_port():
+        url = url.with_port(None)
     sorted_query = sorted(url.query.items())
     # Normalize "http://host" and "http://host/" to the same key.
     if host := url.raw_host:
