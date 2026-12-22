@@ -3419,3 +3419,23 @@ async def test_dropped_connection_sends_no_bytes_and_logs_502(scenario: str, moc
                 break
             await asyncio.sleep(0.02)
     assert f'"GET {path} HTTP/1.1" 502 ' in caplog.text
+
+
+async def test_assert_called_with_explicit_default_port_registered():
+    """Registered with ``:80``, requested without: assertions accept the registered URL."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.get("http://example.com:80/api", status=201)
+        resp = await session.get("http://example.com/api")
+        assert resp.status == 201
+        m.assert_called_with("http://example.com:80/api", "GET")
+        m.assert_any_call("http://example.com:80/api", "GET")
+
+
+async def test_assert_called_with_explicit_default_port_asserted():
+    """Registered and requested without a port: assertions accept ``:80``."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.get("http://example.com/api", status=201)
+        resp = await session.get("http://example.com/api")
+        assert resp.status == 201
+        m.assert_called_with("http://example.com:80/api", "GET")
+        m.assert_any_call("http://example.com:80/api", "GET")
