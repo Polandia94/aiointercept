@@ -2133,6 +2133,43 @@ async def test_callback_result_reason():
         assert resp.reason == "Callback Fine"
 
 
+@pytest.mark.parametrize(
+    ("status", "reason", "expected"),
+    [
+        (404, None, "Not Found"),
+        (500, None, "Internal Server Error"),
+        (999, None, ""),
+        (404, "", ""),
+        (404, "Custom Not Found", "Custom Not Found"),
+    ],
+)
+@pytest.mark.parametrize("use_callback", [True, False], ids=["callback", "static"])
+async def test_default_reason_and_raise_for_status(status, reason, expected, use_callback):
+    """Without reason=, the standard phrase is used and raise_for_status raises ClientResponseError.
+
+    Regression guard for pnuckowski/aioresponses#303, where a callback without a
+    reason produced resp.reason = None and raise_for_status hit an AssertionError.
+    """
+    url = "http://reason.test/default"
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        if use_callback:
+            m.get(url, callback=lambda u, **kw: CallbackResult(status=status, reason=reason), repeat=2)
+        else:
+            m.get(url, status=status, reason=reason, repeat=2)
+
+        resp = await session.get(url)
+        assert resp.reason == expected
+        with pytest.raises(aiohttp.ClientResponseError) as exc_info:
+            resp.raise_for_status()
+        assert exc_info.value.status == status
+        assert exc_info.value.message == expected
+
+        with pytest.raises(aiohttp.ClientResponseError) as exc_info:
+            await session.get(url, raise_for_status=True)
+        assert exc_info.value.status == status
+        assert exc_info.value.message == expected
+
+
 # ---------------------------------------------------------------------------
 # CallbackResult.headers non-None
 # ---------------------------------------------------------------------------
