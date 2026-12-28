@@ -9,17 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- pytest plugin: override the new session-scoped `aiointercept_options` fixture to pass constructor options (such as `mock_external_urls=True`) to the shared server, and the fixtures now fail with a clear message when pytest-asyncio 0.24 or newer is missing.
+- `passthrough_ssl` parameter: pass an `ssl.SSLContext` to control TLS verification (private CA, client certificate) for unmatched requests the mock proxies upstream with `passthrough_unmatched=True` (unmatched paths on a mocked host, or any host once a regex pattern is registered).
+- `shutdown_timeout` parameter (default `0.5`): seconds that handlers still running when the mock stops get to finish before being cancelled. `stop()` takes at most about twice this value.
 - `server_ssl` parameter: pass an `ssl.SSLContext` to serve the mock test server over real TLS (`server_url` becomes `https://...`). Only supported with `mock_external_urls=False`.
 - Document that aiohttp retries idempotent requests (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) once after a disconnect, which affects call counts for unmatched GETs and `exception=True` followed by a success, with workarounds in the migration guide.
 
 ### Changed
 
+- Passthrough responses (`passthrough_unmatched=True`) are now streamed to the client as the upstream sends them instead of being buffered in full, so server-sent events, long polling and large downloads work; an upstream failure after the headers were relayed surfaces as `ClientPayloadError`.
 - A second `repeat=True` registration for the same URL or pattern and method now raises `ValueError` instead of silently replacing the first.
 - Reading `server_url`, `server_host` or `server_port` before the mock is started now raises a `RuntimeError` with a clear message instead of an `AttributeError`.
 
 ### Fixed
 
 - Mocked requests no longer fail with HTTP 500 under `python -X dev` (or `PYTHONASYNCIODEBUG=1`) when warnings are errors: `captured_body`, `kwargs` and `canonical_url` are now kept in the request's own storage instead of custom attributes, which aiohttp warns about in dev mode.
+- `assert_called_with`, `assert_any_call` and other URL comparisons now treat an explicit default port (`http://host:80/...`, `https://host:443/...`) as the same URL as one without it. Request matching is unchanged. Ported from [aioresponses#302](https://github.com/pnuckowski/aioresponses/pull/302). Thanks to [@baimocn](https://github.com/baimocn).
+- Registering, clearing or consuming handlers from different threads (for example `add()` on the test thread while the mock server is matching a request) no longer races, which could make a request fail with HTTP 500 or silently drop a registration.
+- `stop()` (and leaving the context manager) no longer blocks for about two minutes when a response is still streaming; handlers still running get half a second to finish before being cancelled (configurable with `shutdown_timeout`).
 - `stop()` (or leaving `async with`) right after `start()` no longer hangs the process forever when the server thread has not started its event loop yet.
 - Repeated request and response headers are no longer folded into one on aiohttp 4 (aiohttp master): `strict_headers` checks in `assert_called_with` see each repeated header, and passthrough proxying keeps repeated headers such as `Set-Cookie` separate.
 - Passthrough hosts keep passing through when a regex handler is registered.

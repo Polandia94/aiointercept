@@ -689,6 +689,16 @@ class AIOResponseRedirectTest(AsyncTestCase):
             self.assertEqual(str(response.url), "https://httpbingo.org/get?foo=bar")
             self.assertEqual(mocked_response.status, 200)
 
+    @aiointercept(True)
+    async def test_redirect_matches_unordered_query_parameters(self, rsps):
+        target = "https://example.com/items?z=1&a=2"
+        rsps.get(self.url, status=302, headers={"Location": target})
+        rsps.get(target, status=201)
+        response = await self.session.get(self.url)
+
+        self.assertEqual(response.status, 201)
+        self.assertEqual(str(response.url), target)
+
 
 class ApiClient:
     def __init__(self, session: ClientSession):

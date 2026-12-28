@@ -80,3 +80,30 @@ def test_normalize_url(original_url, expected_url, as_str):
     received_url = normalize_url(get_url(original_url, as_str))
     assert isinstance(received_url, URL)
     assert expected_url == str(received_url)
+
+
+@as_str_param
+@pytest.mark.parametrize(
+    ("with_port", "without_port"),
+    [
+        pytest.param("http://example.com:80/api", "http://example.com/api", id="http-80"),
+        pytest.param("https://example.com:443/api", "https://example.com/api", id="https-443"),
+    ],
+)
+def test_normalize_url_strips_explicit_default_port(with_port, without_port, as_str):
+    assert normalize_url(get_url(with_port, as_str)) == normalize_url(get_url(without_port, as_str))
+
+
+@as_str_param
+@pytest.mark.parametrize(
+    ("url", "other"),
+    [
+        pytest.param("http://example.com:8080/api", "http://example.com/api", id="http-8080"),
+        pytest.param("https://example.com:80/api", "https://example.com/api", id="https-80"),
+        pytest.param("http://example.com:443/api", "http://example.com/api", id="http-443"),
+    ],
+)
+def test_normalize_url_keeps_non_default_port(url, other, as_str):
+    normalized = normalize_url(get_url(url, as_str))
+    assert normalized.explicit_port is not None
+    assert normalized != normalize_url(get_url(other, as_str))
