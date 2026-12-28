@@ -271,6 +271,15 @@ Repeat and response queuing
    See the migration guide (``MIGRATING.md``, "Automatic retries of idempotent
    requests") for details and workarounds.
 
+When several registrations match a request, whether exact URLs or regex patterns,
+they are served in registration order. A ``repeat=True`` registration is never used
+up, so register specific URLs before a catch-all pattern:
+
+.. code-block:: python
+
+    m.get("https://api.example.com/users/1", payload={"id": 1}, repeat=True)
+    m.get(re.compile(r"^https://api\.example\.com/"), status=404, repeat=True)
+
 
 Streaming response bodies
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
