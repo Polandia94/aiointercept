@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- With `mock_external_urls=True`, the `ServerDisconnectedError` raised for an unmatched request now names the request (`Server disconnected: aiointercept has no handler for GET http://...`) and carries the diagnosis (closest registration, exhausted `repeat` or registered patterns) as a [PEP 678](https://peps.python.org/pep-0678/) note, instead of only logging it. The exception type and the number of attempts are unchanged.
 - Passthrough responses (`passthrough_unmatched=True`) are now streamed to the client as the upstream sends them instead of being buffered in full, so server-sent events, long polling and large downloads work; an upstream failure after the headers were relayed surfaces as `ClientPayloadError`.
+- When an exact URL and a regex pattern (or several patterns) match the same request, the first registered response is now served first, as in aioresponses. Previously exact URLs always won, so a catch-all `repeat=True` pattern registered before a specific URL now shadows it: register the specific URL first.
 - A second `repeat=True` registration for the same URL or pattern and method now raises `ValueError` instead of silently replacing the first.
 - Reading `server_url`, `server_host` or `server_port` before the mock is started now raises a `RuntimeError` with a clear message instead of an `AttributeError`.
 
@@ -43,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The original request scheme is tracked per connection instead of per host: HTTPS requests on kept-alive connections are no longer proxied upstream as cleartext HTTP with `passthrough_unmatched=True`, `http://` and `https://` handlers on the same host (including http to https redirects) both work, and HTTPS on non-default ports survives `clear()` on kept-alive connections.
 - A `repeat=True` registration made after finite responses for the same URL or pattern no longer discards them; they are served first, then the repeating response.
 - Passthrough upstream failures surface as `ClientConnectionError` on the client instead of an HTTP 500.
+- Responses proxied with `passthrough_unmatched=True` keep the upstream `Content-Length` when the body is not compressed, instead of always arriving chunked without it. Proxied `HEAD` responses keep both `Content-Length` and `Content-Encoding`.
 - The passthrough proxy preserves repeated request and response headers (e.g. multiple `Set-Cookie`).
 - A request whose upload is aborted by the client no longer leaves an empty entry in `m.requests`.
 

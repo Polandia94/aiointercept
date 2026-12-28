@@ -20,6 +20,7 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.abc import AbstractResolver
 from aiohttp.client_exceptions import ClientConnectionError
+from aiohttp.client_proto import ResponseHandler
 from aiohttp.connector import TCPConnector
 from aiohttp.test_utils import TestServer
 from multidict import CIMultiDict
@@ -446,6 +447,39 @@ async def test_url_repeat_error_mixing_repeat_true_and_list():
         m.get("http://mix.test/path", status=200, repeat=True)
         with pytest.raises(ValueError, match="repeat=True, cannot add more handlers"):
             m.get("http://mix.test/path", status=201, repeat=1)
+
+
+_ORDER_URL = "http://order.test/p"
+_ORDER_PATTERN = re.compile(r"^http://order\.test/")
+_ORDER_WIDER_PATTERN = re.compile(r"^http://order\.")
+
+
+@pytest.mark.parametrize(
+    ("registrations", "expected"),
+    [
+        pytest.param([(_ORDER_PATTERN, 1), (_ORDER_URL, 1)], [0, 1], id="pattern-then-url"),
+        pytest.param([(_ORDER_URL, 1), (_ORDER_PATTERN, 1)], [0, 1], id="url-then-pattern"),
+        pytest.param([(_ORDER_URL, 1), (_ORDER_PATTERN, 1), (_ORDER_URL, 1)], [0, 1, 2], id="pattern-between-same-url"),
+        pytest.param(
+            [(_ORDER_PATTERN, 1), (_ORDER_WIDER_PATTERN, 1), (_ORDER_PATTERN, 1)],
+            [0, 1, 2],
+            id="pattern-between-same-pattern",
+        ),
+        pytest.param([(_ORDER_PATTERN, 2), (_ORDER_URL, True)], [0, 0, 1, 1], id="finite-pattern-then-repeat-url"),
+        pytest.param([(_ORDER_PATTERN, True), (_ORDER_URL, 1)], [0, 0, 0], id="repeat-pattern-shadows-later-url"),
+        pytest.param([(_ORDER_URL, True), (_ORDER_PATTERN, 1)], [0, 0, 0], id="repeat-url-shadows-later-pattern"),
+        pytest.param(
+            [(_ORDER_URL, 1), (_ORDER_PATTERN, 1), (_ORDER_URL, True)], [0, 1, 2, 2], id="repeat-tail-keeps-its-place"
+        ),
+    ],
+)
+async def test_first_registered_match_wins(registrations, expected):
+    """Exact URLs and patterns matching the same request are served in registration order."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        for index, (url, repeat) in enumerate(registrations):
+            m.get(url, body=str(index), repeat=repeat)
+        served = [int(await (await session.get(_ORDER_URL)).text()) for _ in expected]
+    assert served == expected
 
 
 class _AddDuringIteration(dict):
@@ -895,6 +929,96 @@ async def test_unmatched_logs_closest_url_hint(caplog):
         "?                             -\n"
         "+ GET http://example.com/users"
     )
+
+
+@pytest.mark.parametrize(("method", "attempts"), [("POST", 1), ("GET", 2)])
+@pytest.mark.parametrize("scheme", ["http", "https"])
+async def test_unmatched_client_error_names_request(scheme: str, method: str, attempts: int):
+    """The client's ServerDisconnectedError names the unmatched request and carries the
+    diagnosis as a note. aiohttp's retry of idempotent methods is unaffected."""
+    url = f"{scheme}://example.com/userss"
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.add(f"{scheme}://example.com/users", method=method)
+        with pytest.raises(aiohttp.ServerDisconnectedError) as exc_info:
+            await session.request(method, url)
+        assert m.call_count == attempts
+    assert str(exc_info.value) == f"Server disconnected: aiointercept has no handler for {method} {url}"
+    assert exc_info.value.message == str(exc_info.value)
+    (note,) = exc_info.value.__notes__
+    assert "closest registered" in note
+    assert f"+ {method} {scheme}://example.com/users" in note
+
+
+async def test_unmatched_client_error_on_kept_alive_connection_reports_exhausted_repeat():
+    """The diagnosis also reaches a request sent on a reused connection."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.post("http://example.com/once")
+        await (await session.post("http://example.com/once")).read()
+        with pytest.raises(
+            aiohttp.ServerDisconnectedError, match=r"no handler for POST http://example\.com/once"
+        ) as exc:
+            await session.post("http://example.com/once")
+    assert "finite repeat exhausted" in exc.value.__notes__[0]
+
+
+async def test_unmatched_client_error_websocket():
+    """A websocket handshake that matches nothing gets the same descriptive error."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True):
+        with pytest.raises(aiohttp.ServerDisconnectedError, match=r"no handler for GET http://example\.com/ws"):
+            await session.ws_connect("ws://example.com/ws")
+
+
+async def test_unmatched_client_error_nested_and_concurrent():
+    """Each error describes its own request, whichever nested instance received it."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as outer:
+        outer.get("http://outer.test/known")
+
+        async def message(url: str) -> str:
+            with pytest.raises(aiohttp.ServerDisconnectedError) as exc_info:
+                await session.post(url)
+            return str(exc_info.value)
+
+        async with aiointercept(mock_external_urls=True) as inner:
+            inner.get("http://inner.test/known")
+            urls = [f"http://{host}.test/{i}" for i in range(10) for host in ("outer", "inner")]
+            messages = await asyncio.gather(*(message(url) for url in urls))
+            assert (outer.call_count, inner.call_count) == (10, 10)
+        assert [m.rsplit(" ", 1)[1] for m in messages] == urls
+        assert (await message("http://outer.test/after")).endswith("POST http://outer.test/after")
+
+
+@pytest.mark.parametrize("scenario", ["exception_handler", "upstream_failure"])
+async def test_deliberate_disconnect_keeps_plain_client_error(scenario: str):
+    """Only unmatched requests are described: other dropped connections keep aiohttp's error."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+    async with (
+        ClientSession() as session,
+        aiointercept(mock_external_urls=True, passthrough_unmatched=scenario == "upstream_failure") as m,
+    ):
+        m.post(f"http://localhost:{closed_port}/boom", exception=True)
+        path = "boom" if scenario == "exception_handler" else "other"
+        with pytest.raises(aiohttp.ServerDisconnectedError) as exc_info:
+            await session.post(f"http://localhost:{closed_port}/{path}")
+    assert str(exc_info.value) == "Server disconnected"
+    assert not hasattr(exc_info.value, "__notes__")
+
+
+async def test_server_url_mode_does_not_patch_client_errors():
+    """mock_external_urls=False touches no global state, so the client error stays aiohttp's own;
+    with mock_external_urls=True the patch is gone after the last instance stops."""
+    original = ResponseHandler.connection_lost
+    async with ClientSession() as session, aiointercept() as m:
+        assert ResponseHandler.connection_lost is original
+        with pytest.raises(aiohttp.ServerDisconnectedError) as exc_info:
+            await session.post(f"{m.server_url}/missing")
+    assert str(exc_info.value) == "Server disconnected"
+    async with aiointercept(mock_external_urls=True):
+        async with aiointercept(mock_external_urls=True):
+            pass
+        assert ResponseHandler.connection_lost is not original
+    assert ResponseHandler.connection_lost is original
 
 
 async def test_add_without_server_raises():
@@ -2745,6 +2869,23 @@ async def test_passthrough_proxied_gzip_body_not_truncated(real_upstream: TestSe
         assert await resp.json() == GZIP_PAYLOAD
 
 
+@pytest.mark.parametrize(("method", "path"), [("GET", "/status/200"), ("HEAD", "/status/200"), ("HEAD", "/gzip")])
+async def test_passthrough_proxied_content_length_preserved(real_upstream: TestServer, method: str, path: str):
+    """The upstream Content-Length reaches the client when the proxy does not
+    decompress anything: an uncompressed body, or a HEAD response (no body)."""
+    url = f"{upstream_base(real_upstream)}{path}"
+    names = ("Content-Length", "Content-Encoding", "Transfer-Encoding")
+    async with ClientSession() as session:
+        direct = await session.request(method, url)
+        direct_body = await direct.read()
+        assert "Content-Length" in direct.headers
+        async with aiointercept(mock_external_urls=True, passthrough_unmatched=True) as m:
+            m.get(f"{upstream_base(real_upstream)}/never-called", status=200)
+            proxied = await session.request(method, url)
+            assert {n: proxied.headers.get(n) for n in names} == {n: direct.headers.get(n) for n in names}
+            assert await proxied.read() == direct_body
+
+
 async def test_passthrough_proxied_redirect_followed_by_client(real_upstream: TestServer):
     """Regression: the proxy must relay 3xx responses untouched so the client's
     own redirect handling (allow_redirects, history) works as it would against
@@ -2768,12 +2909,16 @@ async def test_passthrough_proxied_redirect_not_followed_when_disabled(real_upst
         assert resp.headers["Location"].endswith("/status/200")
 
 
-async def _start_chunked_upstream(release: asyncio.Event, *, abort: bool = False) -> TestServer:
+async def _start_chunked_upstream(
+    release: asyncio.Event, *, abort: bool = False, content_length: int | None = None
+) -> TestServer:
     """Upstream whose ``/stream`` sends a first chunk, then waits for *release*
-    before finishing the body (or, with *abort*, dropping the connection)."""
+    before finishing the body (or, with *abort*, dropping the connection).
+    The body is chunked unless *content_length* is given."""
 
     async def stream(request: web.Request) -> web.StreamResponse:
         resp = web.StreamResponse()
+        resp.content_length = content_length
         await resp.prepare(request)
         await resp.write(b"first")
         await release.wait()
@@ -2812,11 +2957,12 @@ async def test_passthrough_proxied_response_is_streamed():
         await upstream.close()
 
 
-async def test_passthrough_proxied_upstream_failure_mid_stream_drops_client(caplog):
+@pytest.mark.parametrize("content_length", [None, len(b"firstsecond")])
+async def test_passthrough_proxied_upstream_failure_mid_stream_drops_client(caplog, content_length: int | None):
     """If the upstream dies after the headers were relayed, the client sees a
     broken body instead of a cleanly ended, silently truncated one."""
     release = asyncio.Event()
-    upstream = await _start_chunked_upstream(release, abort=True)
+    upstream = await _start_chunked_upstream(release, abort=True, content_length=content_length)
     url = f"{upstream_base(upstream)}/stream"
     caplog.set_level("WARNING")
     try:
@@ -2825,6 +2971,7 @@ async def test_passthrough_proxied_upstream_failure_mid_stream_drops_client(capl
             try:
                 resp = await asyncio.wait_for(session.get(url), timeout=5)
                 assert resp.status == 200
+                assert resp.content_length == content_length
                 assert await asyncio.wait_for(resp.content.readany(), timeout=5) == b"first"
                 release.set()
                 with pytest.raises(aiohttp.ClientPayloadError):

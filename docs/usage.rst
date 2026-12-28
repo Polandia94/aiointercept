@@ -82,7 +82,8 @@ with ``asyncio.to_thread``) to avoid deadlocking.
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Patches aiohttp's ``TCPConnector`` at the **process level** (host resolution,
-TLS context selection and pooled-connection reuse) so every aiohttp request is
+TLS context selection and pooled-connection reuse) and its client protocol (to
+describe unmatched requests) so every aiohttp request is
 redirected to the mock server — even those made by third-party libraries you
 cannot modify.
 
@@ -94,6 +95,13 @@ cannot modify.
         # Code under test calls the real Stripe URL internally
         result = await billing_service.list_charges()
         assert result == []
+
+A request that matches no registration fails with
+``aiohttp.ServerDisconnectedError``. In this mode the error names the request, and
+an exception note shows the closest registration. With
+``mock_external_urls=False`` the client gets aiohttp's plain
+``Server disconnected``; the same diagnosis is logged as a warning on the
+``aiointercept.core`` logger in both modes.
 
 .. warning::
 
@@ -265,6 +273,15 @@ Repeat and response queuing
    ``repeat=2`` to make the first call raise, and an unmatched GET is recorded twice.
    See the migration guide (``MIGRATING.md``, "Automatic retries of idempotent
    requests") for details and workarounds.
+
+When several registrations match a request, whether exact URLs or regex patterns,
+they are served in registration order. A ``repeat=True`` registration is never used
+up, so register specific URLs before a catch-all pattern:
+
+.. code-block:: python
+
+    m.get("https://api.example.com/users/1", payload={"id": 1}, repeat=True)
+    m.get(re.compile(r"^https://api\.example\.com/"), status=404, repeat=True)
 
 
 Streaming response bodies

@@ -67,7 +67,10 @@ jobs:
 
       # --no-sync: a plain `uv run` re-syncs the venv to the lockfile, which
       # would silently revert the aiohttp pin above.
+      # bash on every OS: PowerShell, the Windows default, only reports the last
+      # command's exit code, so a pytest failure would be hidden by the coverage report.
       - name: Tests
+        shell: bash
         run: |
           uv run --no-sync coverage run -m pytest tests/
           uv run --no-sync coverage report --fail-under=99

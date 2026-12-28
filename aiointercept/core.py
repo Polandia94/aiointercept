@@ -1,6 +1,7 @@
 import asyncio
 import difflib
 import inspect
+import itertools
 import json as json_module
 import logging
 import pprint
@@ -21,6 +22,7 @@ from urllib.parse import parse_qs, urlencode
 import aiohttp
 from aiohttp import ClientRequest, ClientResponse, hdrs, web
 from aiohttp.abc import ResolveResult
+from aiohttp.client_proto import ResponseHandler
 from aiohttp.connector import SSLContext, TCPConnector
 from aiohttp.helpers import is_ip_address
 from aiohttp.test_utils import TestServer
@@ -186,10 +188,12 @@ _REQUEST_DATA_KEY: Any = web.RequestKey("aiointercept", _RequestData) if hasattr
 logger = logging.getLogger(__name__)
 
 _PROXY_REQ_DROP = frozenset(("host", "transfer-encoding", "x-aiointercept-orig-scheme"))
-# content-length must be dropped along with content-encoding: the proxy reads
-# the body decompressed, so the upstream value (compressed size) would truncate
-# the relayed response — aiohttp keeps an explicit Content-Length header as-is.
-_PROXY_RESP_DROP = frozenset(("transfer-encoding", "content-encoding", "content-length"))
+_PROXY_RESP_DROP = frozenset(("transfer-encoding",))
+# For an encoded body, content-length must be dropped along with content-encoding:
+# the proxy reads the body decompressed, so the upstream value (compressed size)
+# would truncate the relayed response — aiohttp keeps an explicit Content-Length
+# header as-is.
+_PROXY_ENCODED_RESP_DROP = _PROXY_RESP_DROP | {"content-encoding", "content-length"}
 
 
 class _SelfProxyError(Exception):
@@ -203,6 +207,7 @@ _patch_lock = threading.Lock()
 _real_ssl_context: Any = None
 _real_resolve_host: Any = None
 _real_get: Any = None
+_real_connection_lost: Any = None
 _active_instances: "list[aiointercept]" = []
 # Lock-free snapshot of _active_instances (innermost first), rebuilt on
 # install/remove so the per-connection hot paths (_resolution_target,
@@ -300,10 +305,32 @@ def _shared_ssl_context(connector_self: "TCPConnector", req: "ClientRequest") ->
     return cast("SSLContext | None", _real_ssl_context(connector_self, req))
 
 
+def _shared_connection_lost(protocol_self: "ResponseHandler", exc: BaseException | None) -> None:
+    # The mock drops unmatched requests without answering, so the client's error
+    # says nothing about the cause. Complete aiohttp's own error in place, before
+    # the task waiting on it runs: type, retries and handling stay aiohttp's.
+    transport = protocol_self.transport
+    _real_connection_lost(protocol_self, exc)
+    error = protocol_self.exception()
+    if transport is None or not isinstance(error, aiohttp.ServerDisconnectedError):
+        return
+    server_address = transport.get_extra_info("peername")
+    for inst in _active_snapshot:
+        if server_address == (inst.server_host, inst.server_port):
+            unmatched = inst._unmatched_drops.pop(transport.get_extra_info("sockname"), None)
+            if unmatched is not None:
+                request_line, diagnosis = unmatched
+                error.message = f"Server disconnected: aiointercept has no handler for {request_line}"
+                error.args = (error.message,)
+                error.add_note(diagnosis)
+            return
+
+
 def _install_patches(inst: "aiointercept") -> None:
     """Register ``inst`` and, on the first active instance, patch host
-    resolution, SSL context, and connection reuse at the class level."""
-    global _real_ssl_context, _real_resolve_host, _real_get
+    resolution, SSL context, connection reuse, and connection loss at the class
+    level."""
+    global _real_ssl_context, _real_resolve_host, _real_get, _real_connection_lost
     with _patch_lock:
         first = not _active_instances
         _active_instances.append(inst)
@@ -312,16 +339,18 @@ def _install_patches(inst: "aiointercept") -> None:
             _real_ssl_context = TCPConnector._get_ssl_context  # pyright: ignore[reportPrivateUsage]
             _real_resolve_host = TCPConnector._resolve_host  # pyright: ignore[reportPrivateUsage]
             _real_get = TCPConnector._get  # pyright: ignore[reportPrivateUsage]
+            _real_connection_lost = ResponseHandler.connection_lost
             TCPConnector._get_ssl_context = _shared_ssl_context  # type: ignore[assignment]
             TCPConnector._resolve_host = _shared_resolve_host  # type: ignore[assignment]
             TCPConnector._get = _shared_get  # type: ignore[assignment]
+            ResponseHandler.connection_lost = _shared_connection_lost  # type: ignore[assignment]
 
 
 def _remove_patches(inst: "aiointercept") -> None:
     """Deregister ``inst`` and, once the last active instance is gone, restore
-    the original host resolution, SSL context, and connection reuse. Idempotent:
-    a no-op if ``inst`` was never registered (e.g. ``start()`` failed before
-    patching)."""
+    the original host resolution, SSL context, connection reuse, and connection
+    loss. Idempotent: a no-op if ``inst`` was never registered (e.g. ``start()``
+    failed before patching)."""
     global _real_ssl_context, _real_resolve_host, _real_get
     with _patch_lock:
         if inst not in _active_instances:
@@ -332,6 +361,9 @@ def _remove_patches(inst: "aiointercept") -> None:
             TCPConnector._get_ssl_context = _real_ssl_context  # type: ignore[method-assign]
             TCPConnector._resolve_host = _real_resolve_host  # type: ignore[method-assign]
             TCPConnector._get = _real_get  # type: ignore[method-assign]
+            # _real_connection_lost stays set: a client loop on another thread may
+            # be inside _shared_connection_lost, and must still reach the original.
+            ResponseHandler.connection_lost = _real_connection_lost  # type: ignore[method-assign]
             _real_ssl_context = None
             _real_resolve_host = None
             _real_get = None
@@ -415,6 +447,8 @@ class MockResponse:
         self.call_count: int = 0
         # True for a repeat=True registration: served forever, never popped from a queue.
         self._repeat = False
+        # Position among all registrations: the lowest matching one is served first.
+        self._order = 0
 
     async def __call__(self, request: web.Request) -> web.StreamResponse:
         self.call_count += 1
@@ -574,6 +608,11 @@ class aiointercept:  # noqa: N801
         # server thread. Held only around registry reads and writes: never
         # across an await, nor while a handler or callback runs.
         self._handlers_lock = threading.Lock()
+        self._registration_order = itertools.count()
+
+        # Unmatched requests whose connection was just dropped, for the client side to
+        # report: {client socket address: (request line, diagnosis)}.
+        self._unmatched_drops: dict[Any, tuple[str, str]] = {}
 
         # recorded requests: {(METHOD, URL): [web.Request, ...]}
         self.requests: dict[tuple[str, URL], list[AiointerceptRequest]] = {}
@@ -674,6 +713,7 @@ class aiointercept:  # noqa: N801
                 self.patterns_handler.clear()
             self._host_list.clear()
             self._patterns_list.clear()
+            self._unmatched_drops.clear()
 
     async def _start_server_thread(self) -> None:
         ready = threading.Event()
@@ -818,6 +858,10 @@ class aiointercept:  # noqa: N801
         return f"aiointercept: no handler for {request_line} — no handlers registered."
 
     async def _dispatch(self, request: web.Request) -> web.StreamResponse:
+        client_address = request.transport.get_extra_info("peername") if request.transport is not None else None
+        # A non-aiohttp client never collects its entry, and its port can be reused.
+        self._unmatched_drops.pop(client_address, None)
+
         # The scheme header only rides on the first request of each new
         # connection (aiohttp calls the SSL-context hook on connect), so
         # remember it per connection for later keep-alive requests.
@@ -854,33 +898,22 @@ class aiointercept:  # noqa: N801
         url_str = str(url)
         original_host = request.headers.get("Host", request.url.host)
         with self._handlers_lock:
-            selected_handler = self.handlers.get((url_str, req_method))
-            if isinstance(selected_handler, list):
-                if not selected_handler:
-                    handler: MockResponse | None = None
-                elif selected_handler[0]._repeat:
-                    handler = selected_handler[0]
-                else:
-                    handler = selected_handler.pop(0)
-
-            else:
-                handler = selected_handler
-            if handler is None:
-                original_url = f"{scheme}://{original_host}{request.path_qs}"
-                for (pattern, method), pattern_handler in self.patterns_handler.items():
-                    if pattern.match(original_url) and method == req_method:
-                        if isinstance(pattern_handler, list):
-                            handler = pattern_handler[0]
-                            remaining = pattern_handler[1:]
-                            if handler._repeat:
-                                pass  # repeating tail: keep serving it
-                            elif remaining:
-                                self.patterns_handler[pattern, req_method] = remaining
-                            else:
-                                del self.patterns_handler[pattern, req_method]
-                        else:
-                            handler = pattern_handler
-                        break
+            # Every queue is in registration order, so comparing the head of each
+            # matching queue finds the first registered match overall.
+            queue = self.handlers.get((url_str, req_method))
+            handler = (queue[0] if queue else None) if isinstance(queue, list) else queue
+            matched_pattern: Pattern[str] | None = None
+            original_url = f"{scheme}://{original_host}{request.path_qs}"
+            for (pattern, method), pattern_queue in self.patterns_handler.items():
+                head = pattern_queue[0] if isinstance(pattern_queue, list) else pattern_queue
+                if method != req_method or (handler is not None and handler._order < head._order):
+                    continue
+                if pattern.match(original_url):
+                    queue, handler, matched_pattern = pattern_queue, head, pattern
+            if handler is not None and not handler._repeat and isinstance(queue, list):
+                queue.pop(0)
+                if matched_pattern is not None and not queue:
+                    del self.patterns_handler[matched_pattern, req_method]
 
         if handler is None:
             warning_msg: str | None = None
@@ -907,13 +940,16 @@ class aiointercept:  # noqa: N801
                         allow_redirects=False,
                         ssl=self._passthrough_ssl or True,
                     ) as real_resp:
+                        # A HEAD response has no body to decompress or truncate.
+                        encoded_body = request.method != hdrs.METH_HEAD and hdrs.CONTENT_ENCODING in real_resp.headers
+                        resp_drop = _PROXY_ENCODED_RESP_DROP if encoded_body else _PROXY_RESP_DROP
                         # Stream the body through as it arrives, so slow or
                         # endless upstreams (SSE, long polling) reach the client.
                         proxy_resp = web.StreamResponse(
                             status=real_resp.status,
                             reason=real_resp.reason,
                             headers=CIMultiDict(
-                                (k, v) for k, v in _header_pairs(real_resp) if k.lower() not in _PROXY_RESP_DROP
+                                (k, v) for k, v in _header_pairs(real_resp) if k.lower() not in resp_drop
                             ),
                         )
                         await proxy_resp.prepare(request)
@@ -940,6 +976,9 @@ class aiointercept:  # noqa: N801
                 with self._handlers_lock:
                     warning_msg = self._diagnose_unmatched(req_method, str(url))
             logger.warning(warning_msg)
+            if self._mock_external_urls:
+                # Before closing: the client may notice the drop immediately.
+                self._unmatched_drops[client_address] = (f"{req_method} {url}", warning_msg)
             # this should raise ClientConnectionError on the other side
             return _drop_connection(request)
         assert handler is not None
@@ -1104,6 +1143,7 @@ class aiointercept:  # noqa: N801
             handlers = [mock_response] * repeat
         if isinstance(url, Pattern):
             with self._handlers_lock:
+                mock_response._order = next(self._registration_order)
                 if (url, method) in self.patterns_handler:
                     list_pattern_handler = self.patterns_handler[(url, method)]
                     if isinstance(list_pattern_handler, list) and not list_pattern_handler[-1]._repeat:
@@ -1118,6 +1158,7 @@ class aiointercept:  # noqa: N801
             return mock_response
         handler_url = str(normalize_url(url))
         with self._handlers_lock:
+            mock_response._order = next(self._registration_order)
             if (handler_url, method) in self.handlers:
                 handlers_list = self.handlers[(handler_url, method)]
                 if isinstance(handlers_list, list) and not (handlers_list and handlers_list[-1]._repeat):
