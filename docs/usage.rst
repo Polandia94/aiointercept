@@ -241,6 +241,9 @@ Pass a compiled :class:`re.Pattern` to match a family of URLs:
 
     # Matches https://api.example.com/users/1, /users/42, etc.
 
+The scheme is part of the match: ``^http://`` does not match an ``https://``
+request. Use ``https?://`` to accept both.
+
 .. note::
 
    Patterns are matched against the URL without a default port: aiohttp never puts

@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Regex patterns now match only the scheme the client requested: `^http://example\.com/` no longer answers `https://example.com/` (or the reverse), the same as exact URLs and aioresponses. A test that relied on the mismatch now gets an unmatched request; correct the scheme or use `https?://`.
 - Mocked requests no longer fail with HTTP 500 under `python -X dev` (or `PYTHONASYNCIODEBUG=1`) when warnings are errors: `captured_body`, `kwargs` and `canonical_url` are now kept in the request's own storage instead of custom attributes, which aiohttp warns about in dev mode.
 - `assert_called_with`, `assert_any_call` and other URL comparisons now treat an explicit default port (`http://host:80/...`, `https://host:443/...`) as the same URL as one without it. Request matching is unchanged. Ported from [aioresponses#302](https://github.com/pnuckowski/aioresponses/pull/302). Thanks to [@baimocn](https://github.com/baimocn).
 - Registering, clearing or consuming handlers from different threads (for example `add()` on the test thread while the mock server is matching a request) no longer races, which could make a request fail with HTTP 500 or silently drop a registration.

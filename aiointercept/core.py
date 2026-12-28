@@ -903,15 +903,12 @@ class aiointercept:  # noqa: N801
             queue = self.handlers.get((url_str, req_method))
             handler = (queue[0] if queue else None) if isinstance(queue, list) else queue
             matched_pattern: Pattern[str] | None = None
-            original_urls = [
-                f"https://{original_host}{request.path_qs}",
-                f"http://{original_host}{request.path_qs}",
-            ]
+            original_url = f"{scheme}://{original_host}{request.path_qs}"
             for (pattern, method), pattern_queue in self.patterns_handler.items():
                 head = pattern_queue[0] if isinstance(pattern_queue, list) else pattern_queue
                 if method != req_method or (handler is not None and handler._order < head._order):
                     continue
-                if any(pattern.match(u) for u in original_urls):
+                if pattern.match(original_url):
                     queue, handler, matched_pattern = pattern_queue, head, pattern
             if handler is not None and not handler._repeat and isinstance(queue, list):
                 queue.pop(0)
