@@ -188,10 +188,12 @@ _REQUEST_DATA_KEY: Any = web.RequestKey("aiointercept", _RequestData) if hasattr
 logger = logging.getLogger(__name__)
 
 _PROXY_REQ_DROP = frozenset(("host", "transfer-encoding", "x-aiointercept-orig-scheme"))
-# content-length must be dropped along with content-encoding: the proxy reads
-# the body decompressed, so the upstream value (compressed size) would truncate
-# the relayed response — aiohttp keeps an explicit Content-Length header as-is.
-_PROXY_RESP_DROP = frozenset(("transfer-encoding", "content-encoding", "content-length"))
+_PROXY_RESP_DROP = frozenset(("transfer-encoding",))
+# For an encoded body, content-length must be dropped along with content-encoding:
+# the proxy reads the body decompressed, so the upstream value (compressed size)
+# would truncate the relayed response — aiohttp keeps an explicit Content-Length
+# header as-is.
+_PROXY_ENCODED_RESP_DROP = _PROXY_RESP_DROP | {"content-encoding", "content-length"}
 
 
 class _SelfProxyError(Exception):
@@ -941,13 +943,16 @@ class aiointercept:  # noqa: N801
                         allow_redirects=False,
                         ssl=self._passthrough_ssl or True,
                     ) as real_resp:
+                        # A HEAD response has no body to decompress or truncate.
+                        encoded_body = request.method != hdrs.METH_HEAD and hdrs.CONTENT_ENCODING in real_resp.headers
+                        resp_drop = _PROXY_ENCODED_RESP_DROP if encoded_body else _PROXY_RESP_DROP
                         # Stream the body through as it arrives, so slow or
                         # endless upstreams (SSE, long polling) reach the client.
                         proxy_resp = web.StreamResponse(
                             status=real_resp.status,
                             reason=real_resp.reason,
                             headers=CIMultiDict(
-                                (k, v) for k, v in _header_pairs(real_resp) if k.lower() not in _PROXY_RESP_DROP
+                                (k, v) for k, v in _header_pairs(real_resp) if k.lower() not in resp_drop
                             ),
                         )
                         await proxy_resp.prepare(request)
