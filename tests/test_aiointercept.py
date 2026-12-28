@@ -449,6 +449,39 @@ async def test_url_repeat_error_mixing_repeat_true_and_list():
             m.get("http://mix.test/path", status=201, repeat=1)
 
 
+_ORDER_URL = "http://order.test/p"
+_ORDER_PATTERN = re.compile(r"^http://order\.test/")
+_ORDER_WIDER_PATTERN = re.compile(r"^http://order\.")
+
+
+@pytest.mark.parametrize(
+    ("registrations", "expected"),
+    [
+        pytest.param([(_ORDER_PATTERN, 1), (_ORDER_URL, 1)], [0, 1], id="pattern-then-url"),
+        pytest.param([(_ORDER_URL, 1), (_ORDER_PATTERN, 1)], [0, 1], id="url-then-pattern"),
+        pytest.param([(_ORDER_URL, 1), (_ORDER_PATTERN, 1), (_ORDER_URL, 1)], [0, 1, 2], id="pattern-between-same-url"),
+        pytest.param(
+            [(_ORDER_PATTERN, 1), (_ORDER_WIDER_PATTERN, 1), (_ORDER_PATTERN, 1)],
+            [0, 1, 2],
+            id="pattern-between-same-pattern",
+        ),
+        pytest.param([(_ORDER_PATTERN, 2), (_ORDER_URL, True)], [0, 0, 1, 1], id="finite-pattern-then-repeat-url"),
+        pytest.param([(_ORDER_PATTERN, True), (_ORDER_URL, 1)], [0, 0, 0], id="repeat-pattern-shadows-later-url"),
+        pytest.param([(_ORDER_URL, True), (_ORDER_PATTERN, 1)], [0, 0, 0], id="repeat-url-shadows-later-pattern"),
+        pytest.param(
+            [(_ORDER_URL, 1), (_ORDER_PATTERN, 1), (_ORDER_URL, True)], [0, 1, 2, 2], id="repeat-tail-keeps-its-place"
+        ),
+    ],
+)
+async def test_first_registered_match_wins(registrations, expected):
+    """Exact URLs and patterns matching the same request are served in registration order."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        for index, (url, repeat) in enumerate(registrations):
+            m.get(url, body=str(index), repeat=repeat)
+        served = [int(await (await session.get(_ORDER_URL)).text()) for _ in expected]
+    assert served == expected
+
+
 class _AddDuringIteration(dict):
     """Pattern registry that runs ``on_iterate`` once, right after the first item is yielded.
 
