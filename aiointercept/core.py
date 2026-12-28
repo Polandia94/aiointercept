@@ -1,6 +1,7 @@
 import asyncio
 import difflib
 import inspect
+import itertools
 import json as json_module
 import logging
 import pprint
@@ -444,6 +445,8 @@ class MockResponse:
         self.call_count: int = 0
         # True for a repeat=True registration: served forever, never popped from a queue.
         self._repeat = False
+        # Position among all registrations: the lowest matching one is served first.
+        self._order = 0
 
     async def __call__(self, request: web.Request) -> web.StreamResponse:
         self.call_count += 1
@@ -603,6 +606,7 @@ class aiointercept:  # noqa: N801
         # server thread. Held only around registry reads and writes: never
         # across an await, nor while a handler or callback runs.
         self._handlers_lock = threading.Lock()
+        self._registration_order = itertools.count()
 
         # Unmatched requests whose connection was just dropped, for the client side to
         # report: {client socket address: (request line, diagnosis)}.
@@ -892,36 +896,25 @@ class aiointercept:  # noqa: N801
         url_str = str(url)
         original_host = request.headers.get("Host", request.url.host)
         with self._handlers_lock:
-            selected_handler = self.handlers.get((url_str, req_method))
-            if isinstance(selected_handler, list):
-                if not selected_handler:
-                    handler: MockResponse | None = None
-                elif selected_handler[0]._repeat:
-                    handler = selected_handler[0]
-                else:
-                    handler = selected_handler.pop(0)
-
-            else:
-                handler = selected_handler
-            if handler is None:
-                original_urls = [
-                    f"https://{original_host}{request.path_qs}",
-                    f"http://{original_host}{request.path_qs}",
-                ]
-                for (pattern, method), pattern_handler in self.patterns_handler.items():
-                    if any(pattern.match(u) for u in original_urls) and method == req_method:
-                        if isinstance(pattern_handler, list):
-                            handler = pattern_handler[0]
-                            remaining = pattern_handler[1:]
-                            if handler._repeat:
-                                pass  # repeating tail: keep serving it
-                            elif remaining:
-                                self.patterns_handler[pattern, req_method] = remaining
-                            else:
-                                del self.patterns_handler[pattern, req_method]
-                        else:
-                            handler = pattern_handler
-                        break
+            # Every queue is in registration order, so comparing the head of each
+            # matching queue finds the first registered match overall.
+            queue = self.handlers.get((url_str, req_method))
+            handler = (queue[0] if queue else None) if isinstance(queue, list) else queue
+            matched_pattern: Pattern[str] | None = None
+            original_urls = [
+                f"https://{original_host}{request.path_qs}",
+                f"http://{original_host}{request.path_qs}",
+            ]
+            for (pattern, method), pattern_queue in self.patterns_handler.items():
+                head = pattern_queue[0] if isinstance(pattern_queue, list) else pattern_queue
+                if method != req_method or (handler is not None and handler._order < head._order):
+                    continue
+                if any(pattern.match(u) for u in original_urls):
+                    queue, handler, matched_pattern = pattern_queue, head, pattern
+            if handler is not None and not handler._repeat and isinstance(queue, list):
+                queue.pop(0)
+                if matched_pattern is not None and not queue:
+                    del self.patterns_handler[matched_pattern, req_method]
 
         if handler is None:
             warning_msg: str | None = None
@@ -1148,6 +1141,7 @@ class aiointercept:  # noqa: N801
             handlers = [mock_response] * repeat
         if isinstance(url, Pattern):
             with self._handlers_lock:
+                mock_response._order = next(self._registration_order)
                 if (url, method) in self.patterns_handler:
                     list_pattern_handler = self.patterns_handler[(url, method)]
                     if isinstance(list_pattern_handler, list) and not list_pattern_handler[-1]._repeat:
@@ -1162,6 +1156,7 @@ class aiointercept:  # noqa: N801
             return mock_response
         handler_url = str(normalize_url(url))
         with self._handlers_lock:
+            mock_response._order = next(self._registration_order)
             if (handler_url, method) in self.handlers:
                 handlers_list = self.handlers[(handler_url, method)]
                 if isinstance(handlers_list, list) and not (handlers_list and handlers_list[-1]._repeat):
