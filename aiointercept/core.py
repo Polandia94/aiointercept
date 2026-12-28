@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlencode
 import aiohttp
 from aiohttp import ClientRequest, ClientResponse, hdrs, web
 from aiohttp.abc import ResolveResult
+from aiohttp.client_proto import ResponseHandler
 from aiohttp.connector import SSLContext, TCPConnector
 from aiohttp.helpers import is_ip_address
 from aiohttp.test_utils import TestServer
@@ -203,6 +204,7 @@ _patch_lock = threading.Lock()
 _real_ssl_context: Any = None
 _real_resolve_host: Any = None
 _real_get: Any = None
+_real_connection_lost: Any = None
 _active_instances: "list[aiointercept]" = []
 # Lock-free snapshot of _active_instances (innermost first), rebuilt on
 # install/remove so the per-connection hot paths (_resolution_target,
@@ -300,10 +302,32 @@ def _shared_ssl_context(connector_self: "TCPConnector", req: "ClientRequest") ->
     return cast("SSLContext | None", _real_ssl_context(connector_self, req))
 
 
+def _shared_connection_lost(protocol_self: "ResponseHandler", exc: BaseException | None) -> None:
+    # The mock drops unmatched requests without answering, so the client's error
+    # says nothing about the cause. Complete aiohttp's own error in place, before
+    # the task waiting on it runs: type, retries and handling stay aiohttp's.
+    transport = protocol_self.transport
+    _real_connection_lost(protocol_self, exc)
+    error = protocol_self.exception()
+    if transport is None or not isinstance(error, aiohttp.ServerDisconnectedError):
+        return
+    server_address = transport.get_extra_info("peername")
+    for inst in _active_snapshot:
+        if server_address == (inst.server_host, inst.server_port):
+            unmatched = inst._unmatched_drops.pop(transport.get_extra_info("sockname"), None)
+            if unmatched is not None:
+                request_line, diagnosis = unmatched
+                error.message = f"Server disconnected: aiointercept has no handler for {request_line}"
+                error.args = (error.message,)
+                error.add_note(diagnosis)
+            return
+
+
 def _install_patches(inst: "aiointercept") -> None:
     """Register ``inst`` and, on the first active instance, patch host
-    resolution, SSL context, and connection reuse at the class level."""
-    global _real_ssl_context, _real_resolve_host, _real_get
+    resolution, SSL context, connection reuse, and connection loss at the class
+    level."""
+    global _real_ssl_context, _real_resolve_host, _real_get, _real_connection_lost
     with _patch_lock:
         first = not _active_instances
         _active_instances.append(inst)
@@ -312,16 +336,18 @@ def _install_patches(inst: "aiointercept") -> None:
             _real_ssl_context = TCPConnector._get_ssl_context  # pyright: ignore[reportPrivateUsage]
             _real_resolve_host = TCPConnector._resolve_host  # pyright: ignore[reportPrivateUsage]
             _real_get = TCPConnector._get  # pyright: ignore[reportPrivateUsage]
+            _real_connection_lost = ResponseHandler.connection_lost
             TCPConnector._get_ssl_context = _shared_ssl_context  # type: ignore[assignment]
             TCPConnector._resolve_host = _shared_resolve_host  # type: ignore[assignment]
             TCPConnector._get = _shared_get  # type: ignore[assignment]
+            ResponseHandler.connection_lost = _shared_connection_lost  # type: ignore[assignment]
 
 
 def _remove_patches(inst: "aiointercept") -> None:
     """Deregister ``inst`` and, once the last active instance is gone, restore
-    the original host resolution, SSL context, and connection reuse. Idempotent:
-    a no-op if ``inst`` was never registered (e.g. ``start()`` failed before
-    patching)."""
+    the original host resolution, SSL context, connection reuse, and connection
+    loss. Idempotent: a no-op if ``inst`` was never registered (e.g. ``start()``
+    failed before patching)."""
     global _real_ssl_context, _real_resolve_host, _real_get
     with _patch_lock:
         if inst not in _active_instances:
@@ -332,6 +358,9 @@ def _remove_patches(inst: "aiointercept") -> None:
             TCPConnector._get_ssl_context = _real_ssl_context  # type: ignore[method-assign]
             TCPConnector._resolve_host = _real_resolve_host  # type: ignore[method-assign]
             TCPConnector._get = _real_get  # type: ignore[method-assign]
+            # _real_connection_lost stays set: a client loop on another thread may
+            # be inside _shared_connection_lost, and must still reach the original.
+            ResponseHandler.connection_lost = _real_connection_lost  # type: ignore[method-assign]
             _real_ssl_context = None
             _real_resolve_host = None
             _real_get = None
@@ -575,6 +604,10 @@ class aiointercept:  # noqa: N801
         # across an await, nor while a handler or callback runs.
         self._handlers_lock = threading.Lock()
 
+        # Unmatched requests whose connection was just dropped, for the client side to
+        # report: {client socket address: (request line, diagnosis)}.
+        self._unmatched_drops: dict[Any, tuple[str, str]] = {}
+
         # recorded requests: {(METHOD, URL): [web.Request, ...]}
         self.requests: dict[tuple[str, URL], list[AiointerceptRequest]] = {}
         self.ordered_requests: list[tuple[tuple[str, URL], AiointerceptRequest]] = []
@@ -674,6 +707,7 @@ class aiointercept:  # noqa: N801
                 self.patterns_handler.clear()
             self._host_list.clear()
             self._patterns_list.clear()
+            self._unmatched_drops.clear()
 
     async def _start_server_thread(self) -> None:
         ready = threading.Event()
@@ -818,6 +852,10 @@ class aiointercept:  # noqa: N801
         return f"aiointercept: no handler for {request_line} — no handlers registered."
 
     async def _dispatch(self, request: web.Request) -> web.StreamResponse:
+        client_address = request.transport.get_extra_info("peername") if request.transport is not None else None
+        # A non-aiohttp client never collects its entry, and its port can be reused.
+        self._unmatched_drops.pop(client_address, None)
+
         # The scheme header only rides on the first request of each new
         # connection (aiohttp calls the SSL-context hook on connect), so
         # remember it per connection for later keep-alive requests.
@@ -943,6 +981,9 @@ class aiointercept:  # noqa: N801
                 with self._handlers_lock:
                     warning_msg = self._diagnose_unmatched(req_method, str(url))
             logger.warning(warning_msg)
+            if self._mock_external_urls:
+                # Before closing: the client may notice the drop immediately.
+                self._unmatched_drops[client_address] = (f"{req_method} {url}", warning_msg)
             # this should raise ClientConnectionError on the other side
             return _drop_connection(request)
         assert handler is not None
