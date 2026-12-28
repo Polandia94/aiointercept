@@ -1809,6 +1809,38 @@ async def test_http_and_https_handlers_on_same_host():
         assert ("GET", URL("https://example.com/b")) in m.requests
 
 
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("order", [("http", "https"), ("https", "http")])
+async def test_regex_scheme_selects_handler(scheme: str, order: tuple[str, str]) -> None:
+    """With an http:// and an https:// pattern on one host, each request gets its own scheme's mock."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        for s in order:
+            m.get(re.compile(rf"^{s}://example\.com/"), body=f"{s} mock")
+        resp = await session.get(f"{scheme}://example.com/p")
+        assert await resp.text() == f"{scheme} mock"
+
+
+@pytest.mark.parametrize(("registered", "requested"), [("http", "https"), ("https", "http")])
+async def test_regex_does_not_match_other_scheme(registered: str, requested: str) -> None:
+    """A pattern for one scheme does not answer the other, same as an exact URL."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.get(re.compile(rf"^{registered}://example\.com/"), repeat=True)
+        with pytest.raises(ClientConnectionError):
+            await session.get(f"{requested}://example.com/p")
+
+
+async def test_https_regex_matches_on_keepalive_nondefault_port() -> None:
+    """An https:// pattern also matches later requests on a kept-alive connection,
+    which do not carry the scheme header."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.post(re.compile(r"^https://example\.com:8443/"), body=b"secure", repeat=True)
+        for path in ("one", "two"):
+            resp = await session.post(f"https://example.com:8443/{path}")
+            assert await resp.read() == b"secure"
+        assert m.last_request is not None
+        assert "X-Aiointercept-Orig-Scheme" not in m.last_request.headers
+
+
 async def test_consecutive_https_requests_on_keepalive_recorded_as_https():
     """Every request on a kept-alive HTTPS connection is recorded under https://,
     not only the first one (which is the only one carrying the scheme header)."""
