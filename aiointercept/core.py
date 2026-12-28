@@ -866,12 +866,9 @@ class aiointercept:  # noqa: N801
             else:
                 handler = selected_handler
             if handler is None:
-                original_urls = [
-                    f"https://{original_host}{request.path_qs}",
-                    f"http://{original_host}{request.path_qs}",
-                ]
+                original_url = f"{scheme}://{original_host}{request.path_qs}"
                 for (pattern, method), pattern_handler in self.patterns_handler.items():
-                    if any(pattern.match(u) for u in original_urls) and method == req_method:
+                    if pattern.match(original_url) and method == req_method:
                         if isinstance(pattern_handler, list):
                             handler = pattern_handler[0]
                             remaining = pattern_handler[1:]
