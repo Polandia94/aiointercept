@@ -600,10 +600,12 @@ class aiointercept:  # noqa: N801
         self._https_transports: weakref.WeakSet[asyncio.BaseTransport] = weakref.WeakSet()
         self._patterns_list: list[Pattern[str]] = []
 
-        # handler are (path, method) → handler or list of handlers (if repeat != True)
-        self.handlers: dict[tuple[str, str], MockResponse | list[MockResponse]] = {}
-        # patterns_handler are (pattern, method) → handler or list of handlers (if repeat != True)
-        self.patterns_handler: dict[tuple[Pattern[str], str], MockResponse | list[MockResponse]] = {}
+        # handlers are (path, method) → queue of responses; a repeat=True response
+        # is the last entry and is never popped. A consumed queue stays as [].
+        self.handlers: dict[tuple[str, str], list[MockResponse]] = {}
+        # patterns_handler are (pattern, method) → queue of responses, same rules
+        # except that a consumed queue is deleted, so queues here are never empty.
+        self.patterns_handler: dict[tuple[Pattern[str], str], list[MockResponse]] = {}
         # add()/clear()/stop() run on the caller's thread, _dispatch on the
         # server thread. Held only around registry reads and writes: never
         # across an await, nor while a handler or callback runs.
@@ -840,8 +842,7 @@ class aiointercept:  # noqa: N801
 
     def _diagnose_unmatched(self, method: str, url_str: str) -> str:
         request_line = f"{method} {url_str}"
-        existing = self.handlers.get((url_str, method))
-        if isinstance(existing, list) and not existing:
+        if self.handlers.get((url_str, method)) == []:
             return (
                 f"aiointercept: no handler for {request_line} — "
                 "all registered handlers for this method+url have already been consumed "
@@ -901,16 +902,16 @@ class aiointercept:  # noqa: N801
             # Every queue is in registration order, so comparing the head of each
             # matching queue finds the first registered match overall.
             queue = self.handlers.get((url_str, req_method))
-            handler = (queue[0] if queue else None) if isinstance(queue, list) else queue
+            handler = queue[0] if queue else None
             matched_pattern: Pattern[str] | None = None
             original_url = f"{scheme}://{original_host}{request.path_qs}"
             for (pattern, method), pattern_queue in self.patterns_handler.items():
-                head = pattern_queue[0] if isinstance(pattern_queue, list) else pattern_queue
+                head = pattern_queue[0]
                 if method != req_method or (handler is not None and handler._order < head._order):
                     continue
                 if pattern.match(original_url):
                     queue, handler, matched_pattern = pattern_queue, head, pattern
-            if handler is not None and not handler._repeat and isinstance(queue, list):
+            if queue and not queue[0]._repeat:
                 queue.pop(0)
                 if matched_pattern is not None and not queue:
                     del self.patterns_handler[matched_pattern, req_method]
@@ -1136,7 +1137,7 @@ class aiointercept:  # noqa: N801
             mock_response._repeat = True
             handlers: list[MockResponse] = [mock_response]
         else:
-            if repeat is False or repeat == 0:
+            if repeat == 0:
                 repeat = 1
             if repeat < 1:
                 raise ValueError("repeat must be at least 1")
@@ -1146,7 +1147,7 @@ class aiointercept:  # noqa: N801
                 mock_response._order = next(self._registration_order)
                 if (url, method) in self.patterns_handler:
                     list_pattern_handler = self.patterns_handler[(url, method)]
-                    if isinstance(list_pattern_handler, list) and not list_pattern_handler[-1]._repeat:
+                    if not list_pattern_handler[-1]._repeat:
                         list_pattern_handler += handlers
                     else:
                         raise ValueError(
@@ -1154,21 +1155,21 @@ class aiointercept:  # noqa: N801
                             "cannot add more handlers to it."
                         )
                 else:
-                    self.patterns_handler[url, method] = mock_response if repeat is True else handlers
+                    self.patterns_handler[url, method] = handlers
             return mock_response
         handler_url = str(normalize_url(url))
         with self._handlers_lock:
             mock_response._order = next(self._registration_order)
             if (handler_url, method) in self.handlers:
                 handlers_list = self.handlers[(handler_url, method)]
-                if isinstance(handlers_list, list) and not (handlers_list and handlers_list[-1]._repeat):
+                if not (handlers_list and handlers_list[-1]._repeat):
                     handlers_list += handlers
                 else:
                     raise ValueError(
                         f"Existing handler for {handler_url} {method} has repeat=True, cannot add more handlers to it."
                     )
             else:
-                self.handlers[handler_url, method] = mock_response if repeat is True else handlers
+                self.handlers[handler_url, method] = handlers
         return mock_response
 
     def get(self, url: "URL | str | Pattern[str]", **kwargs: Any) -> "MockResponse":
