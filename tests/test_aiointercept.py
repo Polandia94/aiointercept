@@ -2837,6 +2837,23 @@ async def test_passthrough_proxied_gzip_body_not_truncated(real_upstream: TestSe
         assert await resp.json() == GZIP_PAYLOAD
 
 
+@pytest.mark.parametrize(("method", "path"), [("GET", "/status/200"), ("HEAD", "/status/200"), ("HEAD", "/gzip")])
+async def test_passthrough_proxied_content_length_preserved(real_upstream: TestServer, method: str, path: str):
+    """The upstream Content-Length reaches the client when the proxy does not
+    decompress anything: an uncompressed body, or a HEAD response (no body)."""
+    url = f"{upstream_base(real_upstream)}{path}"
+    names = ("Content-Length", "Content-Encoding", "Transfer-Encoding")
+    async with ClientSession() as session:
+        direct = await session.request(method, url)
+        direct_body = await direct.read()
+        assert "Content-Length" in direct.headers
+        async with aiointercept(mock_external_urls=True, passthrough_unmatched=True) as m:
+            m.get(f"{upstream_base(real_upstream)}/never-called", status=200)
+            proxied = await session.request(method, url)
+            assert {n: proxied.headers.get(n) for n in names} == {n: direct.headers.get(n) for n in names}
+            assert await proxied.read() == direct_body
+
+
 async def test_passthrough_proxied_redirect_followed_by_client(real_upstream: TestServer):
     """Regression: the proxy must relay 3xx responses untouched so the client's
     own redirect handling (allow_redirects, history) works as it would against
@@ -2860,12 +2877,16 @@ async def test_passthrough_proxied_redirect_not_followed_when_disabled(real_upst
         assert resp.headers["Location"].endswith("/status/200")
 
 
-async def _start_chunked_upstream(release: asyncio.Event, *, abort: bool = False) -> TestServer:
+async def _start_chunked_upstream(
+    release: asyncio.Event, *, abort: bool = False, content_length: int | None = None
+) -> TestServer:
     """Upstream whose ``/stream`` sends a first chunk, then waits for *release*
-    before finishing the body (or, with *abort*, dropping the connection)."""
+    before finishing the body (or, with *abort*, dropping the connection).
+    The body is chunked unless *content_length* is given."""
 
     async def stream(request: web.Request) -> web.StreamResponse:
         resp = web.StreamResponse()
+        resp.content_length = content_length
         await resp.prepare(request)
         await resp.write(b"first")
         await release.wait()
@@ -2904,11 +2925,12 @@ async def test_passthrough_proxied_response_is_streamed():
         await upstream.close()
 
 
-async def test_passthrough_proxied_upstream_failure_mid_stream_drops_client(caplog):
+@pytest.mark.parametrize("content_length", [None, len(b"firstsecond")])
+async def test_passthrough_proxied_upstream_failure_mid_stream_drops_client(caplog, content_length: int | None):
     """If the upstream dies after the headers were relayed, the client sees a
     broken body instead of a cleanly ended, silently truncated one."""
     release = asyncio.Event()
-    upstream = await _start_chunked_upstream(release, abort=True)
+    upstream = await _start_chunked_upstream(release, abort=True, content_length=content_length)
     url = f"{upstream_base(upstream)}/stream"
     caplog.set_level("WARNING")
     try:
@@ -2917,6 +2939,7 @@ async def test_passthrough_proxied_upstream_failure_mid_stream_drops_client(capl
             try:
                 resp = await asyncio.wait_for(session.get(url), timeout=5)
                 assert resp.status == 200
+                assert resp.content_length == content_length
                 assert await asyncio.wait_for(resp.content.readany(), timeout=5) == b"first"
                 release.set()
                 with pytest.raises(aiohttp.ClientPayloadError):
