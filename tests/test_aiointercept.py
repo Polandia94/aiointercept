@@ -20,6 +20,7 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.abc import AbstractResolver
 from aiohttp.client_exceptions import ClientConnectionError
+from aiohttp.client_proto import ResponseHandler
 from aiohttp.connector import TCPConnector
 from aiohttp.test_utils import TestServer
 from multidict import CIMultiDict
@@ -895,6 +896,96 @@ async def test_unmatched_logs_closest_url_hint(caplog):
         "?                             -\n"
         "+ GET http://example.com/users"
     )
+
+
+@pytest.mark.parametrize(("method", "attempts"), [("POST", 1), ("GET", 2)])
+@pytest.mark.parametrize("scheme", ["http", "https"])
+async def test_unmatched_client_error_names_request(scheme: str, method: str, attempts: int):
+    """The client's ServerDisconnectedError names the unmatched request and carries the
+    diagnosis as a note. aiohttp's retry of idempotent methods is unaffected."""
+    url = f"{scheme}://example.com/userss"
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.add(f"{scheme}://example.com/users", method=method)
+        with pytest.raises(aiohttp.ServerDisconnectedError) as exc_info:
+            await session.request(method, url)
+        assert m.call_count == attempts
+    assert str(exc_info.value) == f"Server disconnected: aiointercept has no handler for {method} {url}"
+    assert exc_info.value.message == str(exc_info.value)
+    (note,) = exc_info.value.__notes__
+    assert "closest registered" in note
+    assert f"+ {method} {scheme}://example.com/users" in note
+
+
+async def test_unmatched_client_error_on_kept_alive_connection_reports_exhausted_repeat():
+    """The diagnosis also reaches a request sent on a reused connection."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.post("http://example.com/once")
+        await (await session.post("http://example.com/once")).read()
+        with pytest.raises(
+            aiohttp.ServerDisconnectedError, match=r"no handler for POST http://example\.com/once"
+        ) as exc:
+            await session.post("http://example.com/once")
+    assert "finite repeat exhausted" in exc.value.__notes__[0]
+
+
+async def test_unmatched_client_error_websocket():
+    """A websocket handshake that matches nothing gets the same descriptive error."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True):
+        with pytest.raises(aiohttp.ServerDisconnectedError, match=r"no handler for GET http://example\.com/ws"):
+            await session.ws_connect("ws://example.com/ws")
+
+
+async def test_unmatched_client_error_nested_and_concurrent():
+    """Each error describes its own request, whichever nested instance received it."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as outer:
+        outer.get("http://outer.test/known")
+
+        async def message(url: str) -> str:
+            with pytest.raises(aiohttp.ServerDisconnectedError) as exc_info:
+                await session.post(url)
+            return str(exc_info.value)
+
+        async with aiointercept(mock_external_urls=True) as inner:
+            inner.get("http://inner.test/known")
+            urls = [f"http://{host}.test/{i}" for i in range(10) for host in ("outer", "inner")]
+            messages = await asyncio.gather(*(message(url) for url in urls))
+            assert (outer.call_count, inner.call_count) == (10, 10)
+        assert [m.rsplit(" ", 1)[1] for m in messages] == urls
+        assert (await message("http://outer.test/after")).endswith("POST http://outer.test/after")
+
+
+@pytest.mark.parametrize("scenario", ["exception_handler", "upstream_failure"])
+async def test_deliberate_disconnect_keeps_plain_client_error(scenario: str):
+    """Only unmatched requests are described: other dropped connections keep aiohttp's error."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+    async with (
+        ClientSession() as session,
+        aiointercept(mock_external_urls=True, passthrough_unmatched=scenario == "upstream_failure") as m,
+    ):
+        m.post(f"http://localhost:{closed_port}/boom", exception=True)
+        path = "boom" if scenario == "exception_handler" else "other"
+        with pytest.raises(aiohttp.ServerDisconnectedError) as exc_info:
+            await session.post(f"http://localhost:{closed_port}/{path}")
+    assert str(exc_info.value) == "Server disconnected"
+    assert not hasattr(exc_info.value, "__notes__")
+
+
+async def test_server_url_mode_does_not_patch_client_errors():
+    """mock_external_urls=False touches no global state, so the client error stays aiohttp's own;
+    with mock_external_urls=True the patch is gone after the last instance stops."""
+    original = ResponseHandler.connection_lost
+    async with ClientSession() as session, aiointercept() as m:
+        assert ResponseHandler.connection_lost is original
+        with pytest.raises(aiohttp.ServerDisconnectedError) as exc_info:
+            await session.post(f"{m.server_url}/missing")
+    assert str(exc_info.value) == "Server disconnected"
+    async with aiointercept(mock_external_urls=True):
+        async with aiointercept(mock_external_urls=True):
+            pass
+        assert ResponseHandler.connection_lost is not original
+    assert ResponseHandler.connection_lost is original
 
 
 async def test_add_without_server_raises():
