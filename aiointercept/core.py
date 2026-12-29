@@ -232,17 +232,16 @@ def _make_resolve_result(host: str, inst: "aiointercept") -> "ResolveResult":
     )
 
 
-def _resolution_target(host: str) -> "aiointercept | None":
+def _resolution_target(host: str, port: int | None) -> "aiointercept | None":
     """Return the mock instance whose server should serve ``host``, or ``None``
     if the host should be resolved for real (passthrough, or no active mock)."""
-    # DNS patching never intercepts bare IP addresses. aiohttp's own
-    # ``_resolve_host`` short-circuits IP literals before ever calling the
-    # resolver. We must reproduce that short-circuit (See #96).
-    if is_ip_address(host):
-        return None
-
     host = normalize_host(host)
     instances = _active_snapshot
+
+    # An IP address is only mocked by an exact URL on that address and port, never
+    # by a pattern: tests commonly talk to real servers on 127.0.0.1 (see #96).
+    if is_ip_address(host):
+        return next((inst for inst in instances if (host, port) in inst._ip_list), None)
 
     for inst in instances:
         if host in inst._host_list or (inst._patterns_list and host not in inst._passthrough_hosts):
@@ -268,7 +267,7 @@ async def _shared_resolve_host(
     # sits *before* the connector's DNS cache — so a resolution cached before
     # the mock started can never leak a mocked host to the real network, while
     # passthrough hosts keep normal DNS caching.
-    inst = _resolution_target(host)
+    inst = _resolution_target(host, port)
     if inst is not None:
         return [_make_resolve_result(host, inst)]
     return cast("list[ResolveResult]", await _real_resolve_host(connector_self, host, port, traces))
@@ -280,7 +279,7 @@ async def _shared_get(connector_self: "TCPConnector", key: Any, traces: Any) -> 
     # intercepted host, reuse a pooled connection only when it is already
     # connected to that mock's server; otherwise close it so aiohttp opens a
     # fresh connection, which then routes through patched resolution.
-    inst = _resolution_target(key.host)
+    inst = _resolution_target(key.host, key.port)
     if inst is None:
         return await _real_get(connector_self, key, traces)
     conn = await _real_get(connector_self, key, traces)
@@ -297,7 +296,7 @@ async def _shared_get(connector_self: "TCPConnector", key: Any, traces: Any) -> 
 def _shared_ssl_context(connector_self: "TCPConnector", req: "ClientRequest") -> "SSLContext | None":
     # TLS is stripped exactly when the host is routed to a mock server, so
     # this must agree with _shared_resolve_host (one source of truth).
-    if (host := req.url.raw_host) is not None and _resolution_target(host) is not None:
+    if (host := req.url.raw_host) is not None and _resolution_target(host, req.url.port) is not None:
         if req.url.scheme == "https":
             req.headers["X-Aiointercept-Orig-Scheme"] = "https"
         return None
@@ -594,6 +593,8 @@ class aiointercept:  # noqa: N801
         self.passthrough_unmatched = passthrough_unmatched
 
         self._host_list: set[str] = set()
+        # IP addresses are mocked per port, host names on every port.
+        self._ip_list: set[tuple[str, int | None]] = set()
         # Server-side transports whose connection was opened for an https://
         # URL. aiohttp never pools http and https on the same connection, so a
         # per-connection tag tells every later keep-alive request its scheme.
@@ -714,6 +715,7 @@ class aiointercept:  # noqa: N801
                 self.handlers.clear()
                 self.patterns_handler.clear()
             self._host_list.clear()
+            self._ip_list.clear()
             self._patterns_list.clear()
             self._unmatched_drops.clear()
 
@@ -1051,7 +1053,10 @@ class aiointercept:  # noqa: N801
             host = normalize_host(host)
 
             # Map this host → our test server
-            self._host_list.add(host)
+            if is_ip_address(host):
+                self._ip_list.add((host, url.port))
+            else:
+                self._host_list.add(host)
 
         if json is not None:
             body = json_module.dumps(json).encode()
@@ -1208,6 +1213,7 @@ class aiointercept:  # noqa: N801
             self.handlers.clear()
             self.patterns_handler.clear()
         self._host_list.clear()
+        self._ip_list.clear()
         self._patterns_list.clear()
 
     def assert_called(self) -> None:

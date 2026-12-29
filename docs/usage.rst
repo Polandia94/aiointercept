@@ -105,8 +105,9 @@ an exception note shows the closest registration. With
 
 .. warning::
 
-    The patches affect the whole process for the duration of the block. They
-    do not intercept requests to bare IP addresses.
+    The patches affect the whole process for the duration of the block.
+    Requests to a bare IP address are only intercepted when an exact URL is
+    registered on that address and port; regex patterns never match them.
 
 .. warning::
 

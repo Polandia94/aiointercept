@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- With `mock_external_urls=True`, an exact URL registered on an IP address (`http://10.0.0.5/api`) is now served by the mock instead of being silently ignored and sent to the real network. Only the registered address and port are intercepted; other ports stay reachable, and regex patterns still never match a request to an IP address.
 - With `mock_external_urls=True`, the `ServerDisconnectedError` raised for an unmatched request now names the request (`Server disconnected: aiointercept has no handler for GET http://...`) and carries the diagnosis (closest registration, exhausted `repeat` or registered patterns) as a [PEP 678](https://peps.python.org/pep-0678/) note, instead of only logging it. The exception type and the number of attempts are unchanged.
 - Passthrough responses (`passthrough_unmatched=True`) are now streamed to the client as the upstream sends them instead of being buffered in full, so server-sent events, long polling and large downloads work; an upstream failure after the headers were relayed surfaces as `ClientPayloadError`.
 - When an exact URL and a regex pattern (or several patterns) match the same request, the first registered response is now served first, as in aioresponses. Previously exact URLs always won, so a catch-all `repeat=True` pattern registered before a specific URL now shadows it: register the specific URL first.
