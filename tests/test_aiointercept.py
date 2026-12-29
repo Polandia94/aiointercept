@@ -846,6 +846,74 @@ async def test_pattern_does_not_intercept_bare_ip(real_upstream: TestServer):
         assert await resp.text() == "upstream"
 
 
+async def test_registered_ip_is_mocked_only_while_registered(real_upstream: TestServer):
+    """An exact URL on an IP address is served by the mock, even when a connection to the
+    real server is already pooled; clear() and leaving the mock give the address back."""
+    url = f"http://{real_upstream.host}:{real_upstream.port}/status/200"
+    async with ClientSession() as session:
+        assert await (await session.get(url)).text() == "upstream"
+        async with aiointercept(mock_external_urls=True) as m:
+            m.get(url, body="mocked")
+            assert await (await session.get(url)).text() == "mocked"
+            m.assert_called_once_with(url)
+            with pytest.raises(ClientConnectionError):
+                await session.get(f"http://{real_upstream.host}:{real_upstream.port}/status/201")
+            m.clear()
+            assert await (await session.get(url)).text() == "upstream"
+            m.get(url, body="mocked again")
+            assert await (await session.get(url)).text() == "mocked again"
+        assert await (await session.get(url)).text() == "upstream"
+
+
+@pytest.mark.parametrize(
+    ("registered", "requested"),
+    [
+        ("https://127.0.0.1:9/x", "https://127.0.0.1:9/x"),
+        ("http://127.0.0.1:80/x", "http://127.0.0.1/x"),
+        ("https://127.0.0.1/x", "https://127.0.0.1:443/x"),
+        ("http://[::1]:9/x", "http://[::1]:9/x"),
+        ("http://[0:0:0:0:0:0:0:1]:9/x", "http://[::1]:9/x"),
+    ],
+)
+async def test_registered_ip_url_forms(registered: str, requested: str):
+    """https, default ports and IPv6 work for IP addresses as they do for host names."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.get(registered, body="mocked")
+        assert await (await session.get(requested)).text() == "mocked"
+        m.assert_called_once_with(registered)
+
+
+@pytest.mark.parametrize("with_pattern", [False, True])
+async def test_registered_ip_does_not_claim_other_ports(real_upstream: TestServer, with_pattern: bool):
+    """Mocking one port of an IP address leaves servers on its other ports reachable."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as m:
+        m.get(f"http://{real_upstream.host}:9/status/200", body="mocked")
+        if with_pattern:
+            m.get(re.compile(r"^http://.*$"), body="pattern")
+        resp = await session.get(f"http://{real_upstream.host}:{real_upstream.port}/status/200")
+        assert await resp.text() == "upstream"
+
+
+async def test_registered_ip_passthrough_unmatched(real_upstream: TestServer):
+    """With passthrough_unmatched=True, other paths of a mocked IP address reach the real server."""
+    base = f"http://{real_upstream.host}:{real_upstream.port}"
+    async with ClientSession() as session, aiointercept(mock_external_urls=True, passthrough_unmatched=True) as m:
+        m.get(f"{base}/status/200", body="mocked")
+        assert await (await session.get(f"{base}/status/200")).text() == "mocked"
+        resp = await session.get(f"{base}/status/201")
+        assert (resp.status, await resp.text()) == (201, "upstream")
+
+
+async def test_registered_ip_nested_mocks():
+    """The outer mock still answers for an IP address the inner one does not mock."""
+    async with ClientSession() as session, aiointercept(mock_external_urls=True) as outer:
+        outer.get("http://127.0.0.1:9/x", body="outer")
+        async with aiointercept(mock_external_urls=True) as inner:
+            inner.get("http://127.0.0.1:10/x", body="inner")
+            assert await (await session.get("http://127.0.0.1:9/x")).text() == "outer"
+            assert await (await session.get("http://127.0.0.1:10/x")).text() == "inner"
+
+
 # ---------------------------------------------------------------------------
 # Failure scenarios
 # ---------------------------------------------------------------------------
