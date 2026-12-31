@@ -2135,6 +2135,41 @@ async def test_concurrent_requests_no_race():
             assert resp.status == 200
 
 
+@pytest.mark.parametrize(
+    "url", ["http://race.test/x", re.compile(r"^http://race\.test/x$")], ids=["exact-url", "pattern"]
+)
+@pytest.mark.parametrize(("repeat", "served"), [(False, 1), (2, 2)])
+async def test_pending_callback_has_already_used_its_mock(
+    url: str | re.Pattern[str], repeat: bool | int, served: int
+) -> None:
+    """A request uses up its mock before its callback runs, so a concurrent one gets the next mock."""
+    release = asyncio.Event()
+
+    async def pending(url: URL, **kwargs: Any) -> CallbackResult:
+        await release.wait()
+        return CallbackResult(body="callback")
+
+    async with (
+        ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session,
+        aiointercept(mock_external_urls=True) as m,
+    ):
+        m.get(url, callback=pending, repeat=repeat)
+        m.get(url, body="next")
+
+        async def fetch() -> str:
+            async with session.get("http://race.test/x") as resp:
+                return await resp.text()
+
+        tasks = [asyncio.create_task(fetch()) for _ in range(served + 1)]
+        # Requests arrive in any order, but only the one served "next" can finish now.
+        first = await next(asyncio.as_completed(tasks))
+        release.set()
+        bodies = await asyncio.gather(*tasks)
+
+    assert first == "next"
+    assert sorted(bodies) == ["callback"] * served + ["next"]
+
+
 # ---------------------------------------------------------------------------
 # strict_headers=True in assert_called_with
 # ---------------------------------------------------------------------------

@@ -267,6 +267,8 @@ Repeat and response queuing
     m.post(url, status=409, payload={"error": "conflict"})
     # First POST -> 201, second POST -> 409, third POST -> ClientConnectionError
 
+A request uses up its response when it matches, before any callback runs, even if the callback then fails.
+
 .. note::
 
    aiohttp retries idempotent methods (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) once
